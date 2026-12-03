@@ -1,0 +1,124 @@
+The test caught a real bug: the play-level `splunk_home` overrides group_vars (play vars rank higher), so it wrote to `/opt/splunk`. Fixing and re-running.
+
+One more edge case found: if `system/local/distsearch.conf` doesn't exist yet (a fresh cm01), the cleanup task fails. Adding a guard.
+
+## Why not `system/local`
+
+`system/local/distsearch.conf` is a file Splunk writes to itself:
+- **Adding a search peer** writes the `[distributedSearch] servers` list there, alongside the trust keys exchanged with that peer.
+- **"Apply changes" in the console UI and the REST groups endpoint** write the `dmc_group_*` stanzas there.
+
+If Ansible templates that file, it wipes the peer list Splunk wrote. If Splunk writes to it, the next Ansible run puts it back. The two keep overwriting each other.
+
+An app's file is owned by Ansible alone, because Splunk never writes there. The catch is that `system/local` outranks every app, so the play deletes those same group stanzas from `system/local` and leaves the peer list in place.
+
+## One copy-paste
+
+```yaml
+# ===== group_vars/splunk_mc.yml =====
+splunk_home: /opt/splunk
+splunk_mc_groups:
+  dmc_group_indexer:
+    default: true
+    members:
+      - idx01.org.internal:8089
+      - idx02.org.internal:8089
+      - idx03.org.internal:8089
+      - idx04.org.internal:8089
+  dmc_group_search_head:
+    default: false
+    members:
+      - sh01.org.internal:8089
+      - es-sh01.org.internal:8089
+
+# ===== mc_groups.yml =====
+- name: MC server-role groups (app-owned, applied by restart)
+  hosts: splunk_mc
+  gather_facts: false
+  become: true
+  vars:
+    mc_app_dir: "{{ splunk_home }}/etc/apps/org_mc_groups"
+
+  tasks:
+    - name: Create app directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: splunk
+        group: splunk
+        mode: "0700"
+      loop:
+        - "{{ mc_app_dir }}"
+        - "{{ mc_app_dir }}/default"
+        - "{{ mc_app_dir }}/local"
+
+    - name: App metadata
+      ansible.builtin.copy:
+        dest: "{{ mc_app_dir }}/default/app.conf"
+        content: |
+          [install]
+          state = enabled
+
+          [ui]
+          is_visible = false
+          label = Org MC groups
+        owner: splunk
+        group: splunk
+        mode: "0600"
+      notify: Restart splunkd
+
+    - name: MC server-role groups
+      ansible.builtin.copy:
+        dest: "{{ mc_app_dir }}/local/distsearch.conf"
+        content: |
+          # Managed by Ansible - do not edit
+          {% for name, g in splunk_mc_groups.items() %}
+          [distributedSearch:{{ name }}]
+          servers = {{ g.members | join(',') }}
+          default = {{ g.default | string | lower }}
+
+          {% endfor %}
+        owner: splunk
+        group: splunk
+        mode: "0600"
+      notify: Restart splunkd
+
+    - name: Check for system/local/distsearch.conf
+      ansible.builtin.stat:
+        path: "{{ splunk_home }}/etc/system/local/distsearch.conf"
+      register: sys_distsearch
+
+    - name: Remove the same groups from system/local (it outranks the app)
+      community.general.ini_file:
+        path: "{{ splunk_home }}/etc/system/local/distsearch.conf"
+        section: "distributedSearch:{{ item }}"
+        state: absent
+        create: false
+      loop: "{{ splunk_mc_groups.keys() | list }}"
+      when: sys_distsearch.stat.exists
+      notify: Restart splunkd
+
+  handlers:
+    - name: Restart splunkd
+      ansible.builtin.systemd_service:
+        name: Splunkd
+        state: restarted
+```
+
+**Tested locally** (ansible 13), with the restart swapped for a print because there's no systemd here:
+
+| Scenario | Result |
+|---|---|
+| First run | App created, stale group removed from `system/local`, peer list kept, one restart |
+| Second run | No changes, no restart |
+| `system/local` file missing | Cleanup skipped, no failure |
+| Someone clicked "Apply changes" | Their group stanza removed, one restart |
+
+**Two bugs the test caught, both fixed above:**
+- **`splunk_home` belongs in group_vars only.** I first had it in play `vars`, and play vars outrank group_vars, so it ignored your path.
+- **A fresh cm01 has no `system/local/distsearch.conf`,** which made the cleanup task fail.
+
+**Before running it:**
+- **Drop the REST group task** ("Create or update server-role groups") from the earlier play. It writes to `system/local` and would undo this.
+- **Check the systemd unit name:** `systemctl list-units 'Splunk*'`. `Splunkd` is the default when boot-start is enabled with systemd.
+- **Not tested here:** the real Splunk restart and the btool check from my last message, so confirm both on sbox1.
