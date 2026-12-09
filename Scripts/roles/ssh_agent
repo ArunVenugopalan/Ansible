@@ -1,0 +1,88 @@
+---
+mkdir -p roles/ssh_agent/{tasks,defaults,files}
+
+cat > roles/ssh_agent/defaults/main.yml <<'YAML'
+---
+ssh_agent_sock: "{{ lookup('env', 'SSH_AUTH_SOCK') }}"
+ssh_agent_key: "~/.ssh/id_deploy"
+ssh_agent_askpass: /run/ansible-askpass
+ssh_agent_ttl: 900
+YAML
+
+cat > roles/ssh_agent/files/askpass <<'SH'
+#!/bin/sh
+printf '%s\n' "$KEY_PASS"
+SH
+
+cat > roles/ssh_agent/tasks/main.yml <<'YAML'
+---
+- name: This role has no default entry point
+  ansible.builtin.fail:
+    msg: "Use import_role with tasks_from: unlock.yml or lock.yml"
+YAML
+
+cat > roles/ssh_agent/tasks/unlock.yml <<'YAML'
+---
+- name: Assert SSH_AUTH_SOCK is set
+  ansible.builtin.assert:
+    that: ssh_agent_sock | length > 0
+    fail_msg: "SSH_AUTH_SOCK not set - export it for the ansible user first"
+    quiet: true
+
+- name: Install askpass helper
+  ansible.builtin.copy:
+    src: askpass
+    dest: "{{ ssh_agent_askpass }}"
+    mode: "0500"
+
+- name: Start agent on the socket Ansible already points at
+  ansible.builtin.command: "ssh-agent -a {{ ssh_agent_sock }} -t {{ ssh_agent_ttl }}"
+  args:
+    creates: "{{ ssh_agent_sock }}"
+
+- name: Unlock the key
+  ansible.builtin.command: "ssh-add -t {{ ssh_agent_ttl }} {{ ssh_agent_key }}"
+  environment:
+    SSH_AUTH_SOCK: "{{ ssh_agent_sock }}"
+    SSH_ASKPASS: "{{ ssh_agent_askpass }}"
+    SSH_ASKPASS_REQUIRE: force
+    DISPLAY: ":0"
+    KEY_PASS: "{{ enc_ssh_passphrase }}"
+  no_log: true
+  changed_when: true
+YAML
+
+cat > roles/ssh_agent/tasks/lock.yml <<'YAML'
+---
+- name: Drop identities and remove the socket
+  ansible.builtin.shell:
+    cmd: "ssh-add -D; rm -f {{ ssh_agent_sock }} {{ ssh_agent_askpass }}"
+  environment:
+    SSH_AUTH_SOCK: "{{ ssh_agent_sock }}"
+  changed_when: true
+YAML
+
+cat > site.yml <<'YAML'
+- name: Unlock deploy key
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - ansible.builtin.import_role:
+        name: ssh_agent
+        tasks_from: unlock.yml
+
+- name: Real work
+  hosts: all
+  gather_facts: true
+  roles: []
+
+- name: Clear the key
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - ansible.builtin.import_role:
+        name: ssh_agent
+        tasks_from: lock.yml
+YAML
