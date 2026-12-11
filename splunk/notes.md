@@ -33,6 +33,115 @@
 
 **Static list.** Option A's benefits (automatic updates, weighting, sites) matter for large clusters that change often, have uneven disks or span several sites, and you have none of those. Its costs (secret sprawl, dependency on cm01, data loss when UFs restart while cm01 is down, a wider attack surface) apply to you in full.
 
+
+# TLS using UF
+
+Here's the full set for TLS on 9997 with mTLS, by host.
+
+```ini
+############################################################
+# 0. CERTS (every Splunk host): IPA cert via certmonger
+############################################################
+# ipa-getcert request \
+#   -f <d>/host.crt -k <d>/host.key \
+#   -K host/$(hostname -f) -D $(hostname -f) \
+#   -C /usr/local/sbin/splunk-tls-bundle
+#
+# The hook writes:
+#   <d>/host.pem = host.crt + host.key (cert first, then key)
+#   <d>/ca.pem   = copy of /etc/ipa/ca.crt
+#
+# <d> = /opt/splunk/etc/auth/ipa           (idx, sh01, cm01, mc01)
+#       /opt/splunkforwarder/etc/auth/ipa  (UFs)
+
+############################################################
+# 1. PEERS (idx01-03): receive TLS only
+############################################################
+# cm01: etc/manager-apps/org_s2s_tls/local/inputs.conf
+#   (push with: splunk apply cluster-bundle)
+[splunktcp-ssl:9997]
+disabled = 0
+
+[SSL]
+serverCert = /opt/splunk/etc/auth/ipa/host.pem
+requireClientCert = true
+sslVersions = tls1.2,tls1.3
+
+# each peer: etc/apps/org_idxc_peer/local/server.conf (Ansible)
+[sslConfig]
+sslRootCAPath = /opt/splunk/etc/auth/ipa/ca.pem
+
+############################################################
+# 2. UFs: send TLS with own cert
+############################################################
+# etc/apps/org_uf_outputs/local/outputs.conf
+[tcpout]
+defaultGroup = idx
+
+[tcpout:idx]
+server = idx01.org.internal:9997,idx02.org.internal:9997,idx03.org.internal:9997
+clientCert = /opt/splunkforwarder/etc/auth/ipa/host.pem
+sslVerifyServerCert = true
+sslVerifyServerName = true
+useACK = true
+
+# etc/apps/org_uf_outputs/local/server.conf
+[sslConfig]
+sslRootCAPath = /opt/splunkforwarder/etc/auth/ipa/ca.pem
+
+############################################################
+# 3. sh01, cm01, mc01: forward internal logs over TLS
+############################################################
+# etc/apps/org_forward_internal/local/outputs.conf
+[indexAndForward]
+index = false
+
+[tcpout]
+defaultGroup = idx
+forwardedindex.filter.disable = true
+indexAndForward = false
+
+[tcpout:idx]
+server = idx01.org.internal:9997,idx02.org.internal:9997,idx03.org.internal:9997
+clientCert = /opt/splunk/etc/auth/ipa/host.pem
+sslVerifyServerCert = true
+sslVerifyServerName = true
+useACK = true
+
+# etc/apps/org_forward_internal/local/server.conf
+[sslConfig]
+sslRootCAPath = /opt/splunk/etc/auth/ipa/ca.pem
+
+############################################################
+# 4. FIREWALL
+############################################################
+# idx01-03 firewalld: allow 9997/tcp only (no plaintext listener exists)
+# Palo Alto: all UF subnets + sh01/cm01/mc01 -> idx01-03 tcp/9997
+
+############################################################
+# 5. VERIFY
+############################################################
+# From a UF:
+#   openssl s_client -connect idx01.org.internal:9997 \
+#     -cert <d>/host.crt -key <d>/host.key \
+#     -CAfile /etc/ipa/ca.crt -brief
+#
+# In Splunk:
+#   index=_internal source=*metrics.log group=tcpin_connections
+#   | stats count by hostname connectionType
+#   -> every sender should show connectionType=cookedSSL
+```
+
+**Notes**
+- The `[SSL]` stanza on the peers applies to every `splunktcp-ssl` input, so you only need it once.
+- `requireClientCert = true` is what makes this mTLS. Without it, the peers would accept any sender.
+- Restart after changes. The bundle push restarts the peers if needed; the UFs, sh01, cm01 and mc01 need a restart (your existing handler covers it).
+
+
+
+
+
+
 **Links:**
 - https://docs.splunk.com/Documentation/Splunk/latest/Indexer/indexerdiscovery
 - https://docs.splunk.com/Documentation/Splunk/latest/Indexer/useforwarders
