@@ -1,6 +1,7 @@
 ---
-- name: Pin a per-run agent path
+- name: Pin a per-run agent directory
   ansible.builtin.set_fact:
+    ssh_agent_dir: "{{ ssh_agent_base }}/ansible-agent-{{ 99999999 | random }}"
     ssh_agent_sock: "{{ ssh_agent_dir }}/agent.sock"
     ssh_agent_passfile: "{{ ssh_agent_dir }}/pass"
 
@@ -26,9 +27,15 @@
   no_log: true
 
 - name: Start agent
-  ansible.builtin.command: "ssh-agent -a {{ ssh_agent_sock }} -t {{ ssh_agent_ttl }}"
+  ansible.builtin.shell:
+    cmd: "ssh-agent -a {{ ssh_agent_sock }} -t {{ ssh_agent_ttl }} >{{ ssh_agent_dir }}/agent.env 2>/dev/null </dev/null"
   args:
     creates: "{{ ssh_agent_sock }}"
+
+- name: Wait for the agent socket
+  ansible.builtin.wait_for:
+    path: "{{ ssh_agent_sock }}"
+    timeout: 10
 
 - name: Unlock the key from vault
   ansible.builtin.command:
