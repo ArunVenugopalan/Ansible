@@ -1,13 +1,6 @@
 ---
 - name: Pin a per-run agent path
   ansible.builtin.set_fact:
-    ssh_agent_dir: >-
-      {{ ssh_agent_base }}/ansible-agent-{{
-        lookup('env', 'CI_JOB_ID') | default(99999999 | random | string, true) }}
-  when: ssh_agent_dir is not defined
-
-- name: Derive socket and passphrase paths
-  ansible.builtin.set_fact:
     ssh_agent_sock: "{{ ssh_agent_dir }}/agent.sock"
     ssh_agent_passfile: "{{ ssh_agent_dir }}/pass"
 
