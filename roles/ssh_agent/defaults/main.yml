@@ -1,0 +1,4 @@
+---
+ssh_agent_base: "{{ lookup('env', 'XDG_RUNTIME_DIR') | default('/dev/shm', true) }}"
+ssh_agent_askpass: "{{ lookup('env', 'HOME') }}/.local/bin/ansible-askpass"
+ssh_agent_ttl: 900

@@ -1,0 +1,7 @@
+---
+- name: Drop identities and remove the agent directory
+  ansible.builtin.shell:
+    cmd: "ssh-add -D; rm -rf {{ ssh_agent_dir }}"
+  environment:
+    SSH_AUTH_SOCK: "{{ ssh_agent_sock }}"
+  changed_when: true

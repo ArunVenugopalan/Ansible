@@ -1,0 +1,60 @@
+---
+- name: Pin a per-run agent path
+  ansible.builtin.set_fact:
+    ssh_agent_dir: >-
+      {{ ssh_agent_base }}/ansible-agent-{{
+        lookup('env', 'CI_JOB_ID') | default(99999999 | random | string, true) }}
+  when: ssh_agent_dir is not defined
+
+- name: Derive socket and passphrase paths
+  ansible.builtin.set_fact:
+    ssh_agent_sock: "{{ ssh_agent_dir }}/agent.sock"
+    ssh_agent_passfile: "{{ ssh_agent_dir }}/pass"
+
+- name: Install askpass helper
+  ansible.builtin.copy:
+    dest: "{{ ssh_agent_askpass }}"
+    mode: "0700"
+    content: |
+      #!/bin/sh
+      exec cat "$ANSIBLE_ASKPASS_FILE"
+
+- name: Agent directory
+  ansible.builtin.file:
+    path: "{{ ssh_agent_dir }}"
+    state: directory
+    mode: "0700"
+
+- name: Passphrase as a data file
+  ansible.builtin.copy:
+    dest: "{{ ssh_agent_passfile }}"
+    mode: "0400"
+    content: "{{ enc_ssh_passphrase }}"
+  no_log: true
+
+- name: Start agent
+  ansible.builtin.command: "ssh-agent -a {{ ssh_agent_sock }} -t {{ ssh_agent_ttl }}"
+  args:
+    creates: "{{ ssh_agent_sock }}"
+
+- name: Unlock the key from vault
+  ansible.builtin.command:
+    cmd: "ssh-add -t {{ ssh_agent_ttl }} -"
+    stdin: "{{ enc_ssh_private_key }}"
+  environment:
+    SSH_AUTH_SOCK: "{{ ssh_agent_sock }}"
+    SSH_ASKPASS: "{{ ssh_agent_askpass }}"
+    ANSIBLE_ASKPASS_FILE: "{{ ssh_agent_passfile }}"
+    SSH_ASKPASS_REQUIRE: force
+    DISPLAY: ":0"
+  no_log: true
+  changed_when: true
+
+- name: Remove the passphrase file
+  ansible.builtin.file:
+    path: "{{ ssh_agent_passfile }}"
+    state: absent
+
+- name: Point Ansible's SSH at this agent
+  ansible.builtin.set_fact:
+    ansible_ssh_extra_args: "-o IdentityAgent={{ ssh_agent_sock }}"

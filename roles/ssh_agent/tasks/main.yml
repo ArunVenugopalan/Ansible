@@ -1,0 +1,4 @@
+---
+- name: This role has no default entry point
+  ansible.builtin.fail:
+    msg: "Use import_role with tasks_from: unlock.yml or lock.yml"
