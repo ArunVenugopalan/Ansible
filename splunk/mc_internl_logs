@@ -1,0 +1,96 @@
+# MC + LM forward internal logs
+
+That's expected. A full Splunk node keeps its own logs locally unless you tell it to forward them. Your UFs forward by design, and sh01 must already have forwarding set up. cm01 and mc01 just haven't been configured yet.
+
+## 1. Confirm where their logs are stored
+
+Run this from **sh01**:
+
+```spl
+index=_internal (host=cm01* OR host=mc01*) earliest=-15m
+| stats count by host splunk_server
+```
+
+- `splunk_server` = idx01–03: forwarding works.
+- `splunk_server` = cm01 or mc01, or no results: the logs are stored locally.
+
+Don't check from mc01. mc01 has cm01 as a search peer, so it can see cm01's local logs and make it look as if forwarding works.
+
+## 2. Check on cm01 and mc01
+
+```bash
+sudo -u splunk /opt/splunk/bin/splunk btool outputs list --debug | grep -v system/default
+```
+
+- No `[tcpout:...]` with a `server =` line means forwarding isn't configured. The fix is below.
+- If it is configured, look for the error:
+
+```bash
+grep -E "TcpOutputProc|SSL" /opt/splunk/var/log/splunk/splunkd.log | tail -20
+```
+
+The usual causes are:
+- no Palo Alto rule from cm01 or mc01 to idx01–03 on 9997
+- a missing `host.pem` or `ca.pem`
+- a certificate name mismatch
+
+## 3. Fix: cm01 and mc01 only
+
+```yaml
+- name: cm01, mc01 - forward internal logs to peers over TLS
+  hosts: splunk_cm:splunk_mc
+  become: true
+  tasks:
+    - name: App dirs
+      ansible.builtin.file:
+        path: "{{ splunk_home }}/etc/apps/{{ item }}"
+        state: directory
+        owner: "{{ splunk_user }}"
+        group: "{{ splunk_user }}"
+        mode: "0700"
+      loop:
+        - org_tls_ca
+        - org_tls_ca/local
+        - org_forward_internal
+        - org_forward_internal/local
+
+    - name: org_tls_ca server.conf
+      ansible.builtin.copy:
+        dest: "{{ splunk_home }}/etc/apps/org_tls_ca/local/server.conf"
+        content: |
+          [sslConfig]
+          sslRootCAPath = {{ splunk_home }}/etc/auth/ipa/ca.pem
+        owner: "{{ splunk_user }}"
+        group: "{{ splunk_user }}"
+        mode: "0600"
+      notify: Restart splunk
+
+    - name: org_forward_internal outputs.conf
+      ansible.builtin.copy:
+        dest: "{{ splunk_home }}/etc/apps/org_forward_internal/local/outputs.conf"
+        content: |
+          [indexAndForward]
+          index = false
+
+          [tcpout]
+          defaultGroup = idx
+          forwardedindex.filter.disable = true
+          indexAndForward = false
+
+          [tcpout:idx]
+          server = {{ splunk_s2s_servers }}
+          clientCert = {{ splunk_home }}/etc/auth/ipa/host.pem
+          sslVerifyServerCert = true
+          sslVerifyServerName = true
+          useACK = true
+        owner: "{{ splunk_user }}"
+        group: "{{ splunk_user }}"
+        mode: "0600"
+      notify: Restart splunk
+
+  handlers:
+    - name: Restart splunk
+      ansible.builtin.systemd_service:
+        name: "{{ splunk_service }}"
+        state: restarted
+```
