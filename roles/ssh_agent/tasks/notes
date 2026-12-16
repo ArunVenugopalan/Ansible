@@ -1,26 +1,44 @@
-Complete set, tested four ways.
+# Writes the whole ssh_agent role. Run from your ansible/ root.
+# Outside Ansible, once per shell/job:  export SSH_AUTH_SOCK=$HOME/.ansible/agent/agent.sock
 
-```yaml
-# roles/ssh_agent/defaults/main.yml
+mkdir -p roles/ssh_agent/defaults roles/ssh_agent/tasks group_vars/all
+
+cat > roles/ssh_agent/defaults/main.yml <<'EOF'
 ---
-# Session-specific when the wrapper exports SSH_AUTH_SOCK; falls back to a
-# single shared socket when it does not.
-ssh_agent_sock: "{{ lookup('env', 'SSH_AUTH_SOCK') | default(lookup('env', 'HOME') ~ '/.ansible/agent/agent.sock', true) }}"
-ssh_agent_dir: "{{ ssh_agent_sock | dirname }}"
+ssh_agent_dir: "{{ lookup('env', 'HOME') }}/.ansible/agent"
+ssh_agent_sock: "{{ ssh_agent_dir }}/agent.sock"
 ssh_agent_ttl: 900
-```
+EOF
 
-```yaml
-# roles/ssh_agent/tasks/main.yml
+cat > group_vars/all/agent.yml <<'EOF'
+---
+# Same values as the role defaults, so every play sees them with gather_facts: false.
+# Must match the exported SSH_AUTH_SOCK exactly.
+# If $HOME is a shared bind mount across agent containers, use a container-local
+# path here instead, e.g. ssh_agent_dir: /tmp/.ansible-agent
+ssh_agent_dir: "{{ lookup('env', 'HOME') }}/.ansible/agent"
+ssh_agent_sock: "{{ ssh_agent_dir }}/agent.sock"
+ssh_agent_ttl: 900
+EOF
+
+cat > roles/ssh_agent/tasks/main.yml <<'EOF'
 ---
 - name: This role has no default entry point
   ansible.builtin.fail:
     msg: "Use import_role with tasks_from: unlock.yml or lock.yml"
-```
+EOF
 
-```yaml
-# roles/ssh_agent/tasks/unlock.yml
+cat > roles/ssh_agent/tasks/unlock.yml <<'EOF'
 ---
+- name: Agent socket path must match the exported SSH_AUTH_SOCK
+  ansible.builtin.assert:
+    that: ssh_agent_sock == lookup('env', 'SSH_AUTH_SOCK')
+    fail_msg: >-
+      mismatch: role={{ ssh_agent_sock }}
+      exported={{ lookup('env', 'SSH_AUTH_SOCK') | default('(unset)', true) }}
+    success_msg: "both agree on {{ ssh_agent_sock }}"
+    quiet: true
+
 - name: Agent directory
   ansible.builtin.file:
     path: "{{ ssh_agent_dir }}"
@@ -38,7 +56,7 @@ ssh_agent_ttl: 900
     path: "{{ ssh_agent_sock }}"
     timeout: 10
 
-- name: Identities already in the agent
+- name: Identities currently in the agent
   ansible.builtin.command: ssh-add -l
   environment:
     SSH_AUTH_SOCK: "{{ ssh_agent_sock }}"
@@ -46,30 +64,18 @@ ssh_agent_ttl: 900
   failed_when: false
   changed_when: false
 
-- name: Add the deploy key from vault
+- name: Add the deploy key from vault (stdin, never a file)
+  ansible.builtin.command:
+    cmd: "ssh-add -t {{ ssh_agent_ttl }} -"
+    stdin: "{{ enc_ssh_private_key }}"
+  environment:
+    SSH_AUTH_SOCK: "{{ ssh_agent_sock }}"
+  no_log: true
+  changed_when: true
   when: _ssh_agent_have.rc != 0
-  block:
-    - name: Write the key
-      ansible.builtin.copy:
-        dest: "{{ ssh_agent_dir }}/key"
-        mode: "0400"
-        content: "{{ enc_ssh_private_key }}"
-      no_log: true
+EOF
 
-    - name: Add it to the agent
-      ansible.builtin.command: "ssh-add -t {{ ssh_agent_ttl }} {{ ssh_agent_dir }}/key"
-      environment:
-        SSH_AUTH_SOCK: "{{ ssh_agent_sock }}"
-      changed_when: true
-  always:
-    - name: Remove the key file
-      ansible.builtin.file:
-        path: "{{ ssh_agent_dir }}/key"
-        state: absent
-```
-
-```yaml
-# roles/ssh_agent/tasks/lock.yml
+cat > roles/ssh_agent/tasks/lock.yml <<'EOF'
 ---
 - name: Drop identities, kill the agent, remove the directory
   ansible.builtin.shell:
@@ -82,61 +88,4 @@ ssh_agent_ttl: 900
   environment:
     SSH_AUTH_SOCK: "{{ ssh_agent_sock }}"
   changed_when: true
-```
-
-```yaml
-# site.yml
-- hosts: all
-  gather_facts: false
-  pre_tasks:
-    - name: Unlock SSH key
-      ansible.builtin.import_role:
-        name: ssh_agent
-        tasks_from: unlock.yml
-      delegate_to: localhost
-      run_once: true
-
-    - name: Gather facts (first thing to use the agent, bastion hop included)
-      ansible.builtin.setup:
-        gather_subset: ["!all", "!min", "distribution"]
-
-  roles: []          # your real roles here
-
-  post_tasks:
-    - name: Lock
-      ansible.builtin.import_role:
-        name: ssh_agent
-        tasks_from: lock.yml
-      delegate_to: localhost
-      run_once: true
-```
-
-```bash
-#!/bin/bash
-# bin/ap — the only place that decides shared vs session-specific
-set -euo pipefail
-cd "$(dirname "$0")/.."
-export SSH_AUTH_SOCK="$HOME/.ansible/agent/${CI_JOB_ID:-$$}/agent.sock"
-exec ansible-playbook "$@"
-```
-
-**Verification**
-
-```
-1. session-specific (SSH_AUTH_SOCK exported)   ok=9 changed=6 failed=0   leftovers: 0
-2. shared fallback (env unset)                 ok=9 changed=6 failed=0
-3. re-unlock against a live agent              run1 changed=5
-                                               run2 changed=0 skipped=3
-                                               agent holds: 256 SHA256:v1/kuk0V3VCv3G1jZ5V7P4+uisPP3E8AtZFJ9Yi67R4 deploy (ED25519)
-4. -vvv leak check                             keymaterial=0   key file left=0
-```
-
-What changed from what you're running:
-
-- **`ansible_ssh_extra_args` / `IdentityAgent` is gone.** That was the bastion bug — `ProxyJump` re-execs ssh (`Executing proxy command: exec ssh -vv -W '[target]:22' bastion`) and that child gets no `-o IdentityAgent`, only the environment. The socket now comes from `SSH_AUTH_SOCK`, which both hops inherit.
-- **No assert.** `lookup('env', …) | default(…, true)` resolves to the exported path when there is one, and to the canonical shared path when there isn't.
-- **An idempotency guard** on the add, so a shared agent isn't re-populated and the vault isn't re-read on every run (`rc != 0` from `ssh-add -l` means "no identities").
-
-One accurate note on teardown: after the lock, the directory and socket are gone and the agent is killed, but the process shows as `<defunct>` until its parent is reaped — a zombie, not a running agent. On a systemd host that's immediate; it only lingered here because this container's pid 1 doesn't reap orphans.
-
-For the shared-socket mode, drop the `post_tasks` lock — a second concurrent job's teardown kills the first job's agent, which I measured earlier. Session-specific keeps the lock.
+EOF
