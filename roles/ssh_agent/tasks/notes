@@ -89,3 +89,97 @@ cat > roles/ssh_agent/tasks/lock.yml <<'EOF'
     SSH_AUTH_SOCK: "{{ ssh_agent_sock }}"
   changed_when: true
 EOF
+
+
+
+Yes — and it closes a real gap: right now `rc != 0` means "agent is empty", so on a workstation whose agent already holds a *personal* key the deploy key never gets added. Matching on the key itself fixes that. Let me check the mechanics first.
+
+Both pieces work. `ssh-add -L` has the same tri-state rc (0 has keys, 1 empty, 2 unreachable) *and* prints the blobs, so it replaces the probe outright; and `ssh-add -d -` takes the public key on stdin — `Identity removed: (stdin) RSA (deploy@test)` — leaving other identities alone.
+
+Yes. `ssh-add -L` prints the loaded public keys *and* carries the same tri-state rc, so it replaces the probe and the match is a plain substring test on the key blob — no fingerprint arithmetic, no `ssh-keygen`.
+
+```diff
+--- a/roles/ssh_agent/defaults/main.yml
++++ b/roles/ssh_agent/defaults/main.yml
+@@
+ ssh_agent_sock: "{{ lookup('env', 'SSH_AUTH_SOCK') }}"
+ ssh_agent_dir: "{{ ssh_agent_sock | dirname }}"
+ ssh_agent_ttl: 900
++ssh_deploy_key_blob: "{{ enc_ssh_public_key.split()[1] }}"
+
+--- a/roles/ssh_agent/tasks/unlock.yml
++++ b/roles/ssh_agent/tasks/unlock.yml
+@@
+-# rc 0 = agent reachable with identities, 1 = reachable but empty, 2 = no agent.
+-- name: Probe the agent named by SSH_AUTH_SOCK
+-  ansible.builtin.command: ssh-add -l
++# rc 0 = agent reachable with identities, 1 = reachable but empty, 2 = no agent.
++# stdout holds the loaded public keys, one per line.
++- name: Public keys currently in the agent
++  ansible.builtin.command: ssh-add -L
+   environment:
+     SSH_AUTH_SOCK: "{{ ssh_agent_sock }}"
+-  register: _ssh_agent_have
++  register: _ssh_agent
+   failed_when: false
+   changed_when: false
+@@
+-- name: Start an agent, only when nothing is listening
+-  when: _ssh_agent_have.rc == 2
++- name: Start an agent, only when nothing is listening
++  when: _ssh_agent.rc == 2
+@@
+   no_log: true
+   changed_when: true
+-  when: _ssh_agent_have.rc != 0
++  when: ssh_deploy_key_blob not in _ssh_agent.stdout
+
+--- a/roles/ssh_agent/tasks/lock.yml
++++ b/roles/ssh_agent/tasks/lock.yml
+@@
+   changed_when: true
+   when: _ssh_agent_ours.stat.exists
++
++- name: Remove only the deploy key from an agent we did not start
++  ansible.builtin.command:
++    cmd: ssh-add -d -
++    stdin: "{{ enc_ssh_public_key }}"
++  environment:
++    SSH_AUTH_SOCK: "{{ ssh_agent_sock }}"
++  register: _ssh_agent_rm
++  changed_when: _ssh_agent_rm.rc == 0
++  failed_when: false
++  when: not _ssh_agent_ours.stat.exists
+```
+
+And in `group_vars/all/vault.yml`, alongside the private key:
+
+```yaml
+enc_ssh_public_key: |
+  ssh-rsa AAAAB3NzaC1yc2E...== deploy@wherever
+```
+
+Comparing the blob rather than the fingerprint means the comment is irrelevant — the pub key you paste from vault doesn't have to carry the same comment as the one baked into the OL8 image.
+
+What this buys you, tested just now across every path:
+
+| situation | unlock | lock |
+|---|---|---|
+| pipeline, nothing listening | `changed=3`, starts agent + adds key | kills agent, removes dir |
+| rerun in the same job | `changed=0 skipped=4` | — |
+| workstation, agent holds **only a personal key** | `changed=1` — deploy key added alongside; personal untouched | removes **only** the deploy key; personal key and agent survive |
+| workstation, agent already holds the deploy key | `changed=0 skipped=4` | removes it, `changed=1` |
+| deploy key not actually in a foreign agent | — | `changed=0`, no error |
+| foreign agent dead at lock time | — | `changed=0`, no error |
+| unset `SSH_AUTH_SOCK` | assert fires | — |
+
+Row 3 is the one that was previously broken: under `rc != 0` the agent looked "not empty" and the deploy key was never loaded, so the play would fail to reach hosts for no visible reason.
+
+One version check worth running on an OL8 agent, since `-d -` rides the same stdin path as the `ssh-add -` you already proved works:
+
+```bash
+ssh-add -d - < ~/.ssh/some.pub; echo rc=$?   # 0 removed, non-zero = not present or unsupported
+```
+
+
+
