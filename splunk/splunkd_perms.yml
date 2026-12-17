@@ -1,0 +1,36 @@
+---
+- name: Splunkd unit must not use ExecStart=! (drops the capability)
+  ansible.builtin.command: grep -c '^ExecStart=!' /etc/systemd/system/Splunkd.service
+  register: splunkd_bang
+  changed_when: false
+  failed_when: splunkd_bang.stdout != "0"
+
+- name: Splunkd drop-in dir
+  ansible.builtin.file:
+    path: /etc/systemd/system/Splunkd.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Splunkd least-privilege read access
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/Splunkd.service.d/10-least-privilege.conf
+    content: |
+      [Service]
+      NoNewPrivileges=yes
+      AmbientCapabilities=CAP_DAC_READ_SEARCH
+      CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload and restart splunkd
+
+##########
+# handler
+##########
+- name: Reload and restart splunkd
+  ansible.builtin.systemd_service:
+    name: Splunkd
+    daemon_reload: true
+    state: restarted
